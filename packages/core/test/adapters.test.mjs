@@ -431,6 +431,7 @@ test("streamChatAsResponses reports a usage-only Kimi-style tail as incomplete w
   assert.match(body, /event: response.incomplete/);
   assert.match(body, /"reason":"adapter_eof"/);
   assert.doesNotMatch(body, /event: response.completed/);
+  assert.ok(Number.isFinite(terminal.firstTokenAt));
   assert.deepEqual(terminal, {
     sawDoneMarker: false,
     sawFinishReason: false,
@@ -438,6 +439,7 @@ test("streamChatAsResponses reports a usage-only Kimi-style tail as incomplete w
     usageFooterAccepted: false,
     acceptUsageFooterAsTerminal: false,
     preludeRetryCount: 0,
+    firstTokenAt: terminal.firstTokenAt,
     terminalSeen: false,
     toolCallCount: 0,
     errorCode: "SWITCHYARD_INCOMPLETE_STREAM",
@@ -1011,6 +1013,81 @@ test("streamChatAsAnthropic keeps reasoning off the answer text", async () => {
   assert.match(body, /"type":"text_delta"/);
   assert.match(body, /"text":"结论"/);
   assert.doesNotMatch(body, /"type":"text_delta"[^}]*"text":"先分析"/);
+});
+
+test("streamChatAsAnthropic captures usage and first-token timing from Chat SSE", async () => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode([
+        'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}',
+        "",
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+        "",
+        'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128}}',
+        "",
+        "data: [DONE]",
+        "",
+        ""
+      ].join("\n")));
+      controller.close();
+    }
+  });
+  let body = "";
+  const res = new Writable({
+    write(chunk, _enc, cb) {
+      body += chunk.toString();
+      cb();
+    }
+  });
+  res.writeHead = () => {};
+  let summary = null;
+  await streamChatAsAnthropic({ body: stream, ok: true, status: 200 }, res, "m", {
+    heartbeatMs: 60_000,
+    onStreamSummary: (value) => { summary = value; }
+  });
+  assert.match(body, /"output_tokens":8/);
+  assert.ok(summary, "summary emitted");
+  assert.equal(summary.usage.prompt_tokens, 120);
+  assert.equal(summary.usage.completion_tokens, 8);
+  assert.ok(Number.isFinite(summary.firstTokenAt));
+  assert.equal(summary.terminalState, "completed");
+  assert.equal(summary.terminalReason, "protocol_terminal");
+});
+
+test("streamResponsesAsAnthropic captures Responses usage and first token", async () => {
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode([
+        'event: response.output_text.delta',
+        'data: {"type":"response.output_text.delta","delta":"ok"}',
+        "",
+        'event: response.completed',
+        'data: {"type":"response.completed","response":{"usage":{"input_tokens":42,"output_tokens":5}}}',
+        "",
+        "data: [DONE]",
+        "",
+        ""
+      ].join("\n")));
+      controller.close();
+    }
+  });
+  let body = "";
+  const res = new Writable({
+    write(chunk, _enc, cb) {
+      body += chunk.toString();
+      cb();
+    }
+  });
+  res.writeHead = () => {};
+  let summary = null;
+  await streamResponsesAsAnthropic({ body: stream, ok: true, status: 200 }, res, "m", {
+    heartbeatMs: 60_000,
+    onStreamSummary: (value) => { summary = value; }
+  });
+  assert.match(body, /"output_tokens":5/);
+  assert.equal(summary.usage.prompt_tokens, 42);
+  assert.equal(summary.usage.completion_tokens, 5);
+  assert.ok(Number.isFinite(summary.firstTokenAt));
 });
 
 test("chatToAnthropic converts tool_calls back to tool_use blocks", () => {

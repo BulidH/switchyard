@@ -41,6 +41,7 @@ test("request log store · writes sanitized SQLite rows and aggregates usage", a
     apiFormat: "openai_chat",
     status: 200,
     ms: 123,
+    firstTokenMs: 40,
     promptTokens: 11,
     completionTokens: 2,
     totalTokens: 13,
@@ -69,6 +70,7 @@ test("request log store · writes sanitized SQLite rows and aggregates usage", a
   assert.equal(rows.length, 2);
   assert.equal(rows[0].model_id, "p/a");
   assert.equal(rows[0].latency_ms, 50);
+  assert.equal(rows[1].first_token_ms, 40);
   assert.equal(JSON.stringify(rows).includes("do not store me"), false);
 
   const usage = store.usageByModel();

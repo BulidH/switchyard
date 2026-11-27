@@ -42,6 +42,7 @@ import {
   pickAndRefreshAccount
 } from "../account-pool/index.mjs";
 import { retryAfterMs, withDispatchRetry } from "./retry-policy.mjs";
+import { runWithModelFallback } from "../model-fallback.mjs";
 
 const ACCOUNT_POOL_FAILOVER_STATUSES = new Set([401, 403, 429, 500, 502, 503, 504]);
 const ACCOUNT_POOL_MAX_ATTEMPTS = 3;
@@ -224,6 +225,32 @@ async function runWithAccountPool(provider, opts, runner) {
 }
 
 export async function dispatchChat(provider, upstreamModel, chatBody, opts = {}) {
+  const primaryRoute = {
+    provider,
+    upstreamModel,
+    model: opts.model || { id: upstreamModel, providerId: provider?.id, upstreamModel }
+  };
+  let lastDispatchOpts = null;
+  const result = await runWithModelFallback({
+    primaryRoute,
+    config: opts.config,
+    stream: Boolean(chatBody?.stream),
+    signal: opts.signal,
+    dispatch: (route, { signal }) => {
+      const nextOpts = {
+        ...opts,
+        model: route.model,
+        signal,
+        ...(route.model?.proxyUrl ? { proxyUrl: route.model.proxyUrl } : {})
+      };
+      lastDispatchOpts = nextOpts;
+      return dispatchChatCore(route.provider, route.upstreamModel, chatBody, nextOpts);
+    }
+  });
+  return attachOutboundBodyRef(result, lastDispatchOpts || opts);
+}
+
+async function dispatchChatCore(provider, upstreamModel, chatBody, opts = {}) {
   // 账号池已在 runWithAccountPool 内换号 failover（最多 ACCOUNT_POOL_MAX_ATTEMPTS 个账号）。
   // 若外层 withDispatchRetry 再叠一轮重试，会放大成「池尝试 × 重试」次上游调用
   // （默认 3×3=9），对 5xx/限流场景反而加剧压力。故账号池供应商关闭外层重试，
@@ -242,7 +269,7 @@ export async function dispatchChat(provider, upstreamModel, chatBody, opts = {})
     runWithAccountPool(provider, poolOpts, (activeProvider, account) =>
       dispatchChatOnce(activeProvider, upstreamModel, chatBody, opts, account)
     )
-  ).then((result) => attachOutboundBodyRef(result, opts));
+  );
 }
 
 async function dispatchChatOnce(provider, upstreamModel, chatBody, opts = {}, account = null) {
@@ -451,11 +478,44 @@ export async function dispatchResponses(provider, upstreamModel, responsesBody, 
     const chatBody = stripInternalFields({ ...responsesBody, model: upstreamModel });
     return dispatchChat(provider, upstreamModel, chatBody, opts);
   }
+  const primaryRoute = {
+    provider,
+    upstreamModel,
+    model: opts.model || { id: upstreamModel, providerId: provider?.id, upstreamModel }
+  };
+  let lastDispatchOpts = null;
+  const result = await runWithModelFallback({
+    primaryRoute,
+    config: opts.config,
+    stream: Boolean(responsesBody?.stream),
+    signal: opts.signal,
+    dispatch: (route, { signal }) => {
+      if ((route.provider?.apiFormat || "openai_chat") !== "openai_responses") {
+        return Promise.resolve({
+          kind: "error",
+          status: 502,
+          payload: { error: `fallback model ${route.model?.id || ""} is not an openai_responses provider` }
+        });
+      }
+      const nextOpts = {
+        ...opts,
+        model: route.model,
+        signal,
+        ...(route.model?.proxyUrl ? { proxyUrl: route.model.proxyUrl } : {})
+      };
+      lastDispatchOpts = nextOpts;
+      return dispatchResponsesCore(route.provider, route.upstreamModel, responsesBody, nextOpts);
+    }
+  });
+  return attachOutboundBodyRef(result, lastDispatchOpts || opts);
+}
+
+async function dispatchResponsesCore(provider, upstreamModel, responsesBody, opts = {}) {
   return withDispatchRetry(provider, opts.model, opts, () =>
     runWithAccountPool(provider, opts, (activeProvider, account) =>
       dispatchResponsesOnce(activeProvider, upstreamModel, responsesBody, opts, account)
     )
-  ).then((result) => attachOutboundBodyRef(result, opts));
+  );
 }
 
 async function dispatchResponsesOnce(provider, upstreamModel, responsesBody, opts = {}, account = null) {

@@ -118,6 +118,7 @@ function sensitiveSessionKeyFromReq(req) {
 function dispatchOptsFromReq(req, base = {}, { config, onSensitiveAudit } = {}) {
   return {
     ...base,
+    config,
     signal: REQUEST_ABORT_SIGNALS.get(req)?.signal,
     incomingHeaders: incomingHeadersFromReq(req),
     // aigo / 号池：透传 Codex App 身份头（对齐 CC Switch local proxy）
@@ -151,6 +152,24 @@ function streamCompatibility(config, route, protocol = "") {
 
 function streamIdleTimeoutMs(config, route, protocol = "") {
   return streamCompatibility(config, route, protocol).idleTimeoutMs;
+}
+
+// Anthropic/Responses 客户端本身不知道 Chat 的 stream_options；协议转换后
+// 不补 include_usage，上游就不会回末帧 usage，请求日志的 token/速度只能是 0。
+// provider.disableStreamOptions=true 可关闭该注入（兼容不接受该字段的中转）。
+function withChatStreamUsage(body, route) {
+  if (!body?.stream) return body;
+  const apiFormat = route?.provider?.apiFormat || "openai_chat";
+  if (apiFormat !== "openai_chat" && apiFormat !== "antigravity") return body;
+  if (route?.provider?.disableStreamOptions === true) return body;
+  if (body.stream_options?.include_usage !== undefined) return body;
+  return { ...body, stream_options: { ...(body.stream_options || {}), include_usage: true } };
+}
+
+function firstTokenMsFromSummary(record, summary) {
+  if (!summary?.firstTokenAt || !record?._startedAt) return null;
+  const ms = Number(summary.firstTokenAt) - Number(record._startedAt);
+  return Number.isFinite(ms) && ms >= 0 ? Math.trunc(ms) : null;
 }
 
 function stripClientPrefix(pathname) {
@@ -210,6 +229,7 @@ export function createServer({ onLog } = {}) {
       method: req.method,
       path: url.pathname,
       clientId: clientId || null,
+      _startedAt: Date.now(),
       correlationThreadId: codexThreadCorrelation(req, clientId) || null
     };
     try {
@@ -957,6 +977,8 @@ function recordStreamDiagnostics(record, summary, { status = 0, error = "" } = {
   record.requestSummary.streamDiagnostics = sanitizeStreamDiagnostics(summary);
   // 把流式解析到的 usage 落到 requestRecord 顶层，request_logs 入库才能汇总 Token
   if (summary.usage) applyUsageToRequestRecord(record, summary.usage);
+  const ttft = firstTokenMsFromSummary(record, summary);
+  if (ttft != null) record.firstTokenMs = ttft;
   // 上游以 4xx/5xx 拒绝时，把它的原话记进 error —— 否则这类失败只有空 error，
   // 客户端和面板都看不出原因（context_length_exceeded 等就藏在上游 body 里）。
   const upstreamError = typeof summary.upstreamError === "string" && summary.upstreamError.trim()
@@ -990,6 +1012,10 @@ function recordDispatchCompatibility(record, result) {
   }
   if (result.errorClass) record.requestSummary.errorClass = result.errorClass;
   if (result.requestOverrides) record.requestSummary.requestOverrides = result.requestOverrides;
+  // 模型级降级：记录被降级的原模型、目标模型与触发原因，供日志/面板排查。
+  if (result.modelFallback) {
+    record.requestSummary.modelFallback = result.modelFallback;
+  }
   // 网关同模型重试：写入 request 记录，便于日志与排查
   if (Number.isFinite(Number(result.retryCount)) && Number(result.retryCount) > 0) {
     record.retryCount = Number(result.retryCount);
@@ -1151,7 +1177,7 @@ async function handleChat(config, req, res, clientId, emit, requestRecord, withD
   emitTraceStart(emit, requestRecord);
   if (body.stream) {
     // 流式支持 openai_chat 直通和 anthropic_messages 翻译两种模式。
-    const result = await dispatchChat(route.provider, route.upstreamModel, chatBody, withDispatchOpts(req, { clientId, model: route.model, stream: true, proxyUrl: route.model.proxyUrl }));
+    const result = await dispatchChat(route.provider, route.upstreamModel, withChatStreamUsage(chatBody, route), withDispatchOpts(req, { clientId, model: route.model, stream: true, proxyUrl: route.model.proxyUrl }));
     recordDispatchCompatibility(requestRecord, result);
     if (result.kind === "stream") {
       recordResponseSummary(requestRecord, null, { stream: true, status: result.upstream?.status || 0 });
@@ -1369,7 +1395,7 @@ async function handleResponses(config, req, res, clientId, emit, requestRecord, 
       emit({ level: "info", msg: "responses", model: body.model, upstream: route.upstreamModel, apiFormat: route.provider.apiFormat, syntheticStream: true });
       return streamResponsePayload(res, chatToResponse(fallback.payload, body.model, { namespaceMap }));
     }
-    const result = await dispatchChat(route.provider, route.upstreamModel, { ...chatBody, stream: true }, withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
+    const result = await dispatchChat(route.provider, route.upstreamModel, withChatStreamUsage({ ...chatBody, stream: true }, route), withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
     recordDispatchCompatibility(requestRecord, result);
     if (result.kind !== "stream") {
       const message = result.kind === "error"
@@ -1394,7 +1420,7 @@ async function handleResponses(config, req, res, clientId, emit, requestRecord, 
       idleTimeoutMs: streamIdleTimeoutMs(config, route),
       retryUpstream: streamPolicy.retryPreludeOnEof
         ? async () => {
-          const next = await dispatchChat(route.provider, route.upstreamModel, { ...chatBody, stream: true }, withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
+          const next = await dispatchChat(route.provider, route.upstreamModel, withChatStreamUsage({ ...chatBody, stream: true }, route), withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
           if (next.kind !== "stream") {
             if (next.kind === "error") throw new Error(requestPayloadError(next.payload) || `status ${next.status}`);
             throw new Error("chat stream retry did not return a stream");
@@ -1420,6 +1446,8 @@ async function handleResponses(config, req, res, clientId, emit, requestRecord, 
         requestRecord.requestSummary.chatStreamTerminal = diagnostics;
         if (!requestRecord.responseSummary) requestRecord.responseSummary = {};
         requestRecord.responseSummary.chatStreamTerminal = diagnostics;
+        const ttft = firstTokenMsFromSummary(requestRecord, diagnostics);
+        if (ttft != null) requestRecord.firstTokenMs = ttft;
         // 上游没给出终止标记 → 日志必须能看出来，而不是留一行 status 200 的空记录
         const sawTerminal = Boolean(diagnostics?.terminalSeen
           ?? (diagnostics?.sawDoneMarker || diagnostics?.sawFinishReason));
@@ -1566,6 +1594,7 @@ function createStreamDiagnostics(protocol) {
     sawTerminalEvent: false,
     sawMeaningfulEvent: false,
     usage: null,
+    firstTokenAt: null,
     // 采样一小段输出文本，供请求日志「回」摘要（非完整落盘）
     textSample: ""
   };
@@ -1657,7 +1686,10 @@ function observeSseEvent(diag, event, protocol) {
     ? isChatMeaningfulEvent(parsed)
     : isResponsesMeaningfulEvent(eventName, dataType);
   if (terminal) diag.sawTerminalEvent = true;
-  if (meaningful) diag.sawMeaningfulEvent = true;
+  if (meaningful) {
+    diag.sawMeaningfulEvent = true;
+    if (!diag.firstTokenAt) diag.firstTokenAt = Date.now();
+  }
   return { terminal, meaningful };
 }
 
@@ -1739,6 +1771,7 @@ function publicStreamDiagnostics(diag, extra = {}) {
     retryCount: diag.retryCount,
     preludeRetryCount: diag.preludeRetryCount,
     usage: diag.usage || null,
+    firstTokenAt: diag.firstTokenAt || null,
     textSample: typeof diag.textSample === "string" ? diag.textSample.slice(0, 800) : "",
     terminalState,
     terminalReason: extra.terminalReason || (sawTerminalEvent ? "protocol_terminal" : "adapter_eof"),
@@ -2025,7 +2058,7 @@ async function handleAnthropicMessages(config, req, res, clientId, emit, request
       maybeCaptureClaudeDebugResponse(requestRecord, responsePayload, { status: result.status, stream: true, stage: "handleAnthropicMessages:synthetic-stream" });
       return streamMessageAsAnthropic(chatToAnthropic(result.payload, body.model), res);
     }
-    const result = await dispatchChat(route.provider, route.upstreamModel, { ...chatBody, stream: true }, withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
+    const result = await dispatchChat(route.provider, route.upstreamModel, withChatStreamUsage({ ...chatBody, stream: true }, route), withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));
     if (result.kind !== "stream") {
       const message = result.kind === "error"
         ? (requestPayloadError(result.payload) || `status ${result.status}`)
@@ -2050,7 +2083,10 @@ async function handleAnthropicMessages(config, req, res, clientId, emit, request
       });
     }
     return streamChatAsAnthropic(result.upstream, res, body.model, {
-      idleTimeoutMs: streamIdleTimeoutMs(config, route)
+      idleTimeoutMs: streamIdleTimeoutMs(config, route),
+      onStreamSummary: (summary) => {
+        recordStreamDiagnostics(requestRecord, summary, { status: result.upstream?.status || 0 });
+      }
     });
   }
   const result = await dispatchChat(route.provider, route.upstreamModel, chatBody, withDispatchOpts(req, { clientId, model: route.model, proxyUrl: route.model.proxyUrl }));

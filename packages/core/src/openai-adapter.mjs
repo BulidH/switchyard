@@ -455,6 +455,10 @@ export async function streamChatAsResponses(upstream, res, requestedModel, optio
   let reasoningOutputIndex = null;
   let messageOutputIndex = null;
   let capturedUsage = null;
+  let firstTokenAt = null;
+  const markFirstToken = () => {
+    if (firstTokenAt == null) firstTokenAt = Date.now();
+  };
   const thinkSplitter = new ThinkTagStreamSplitter();
   const ensureReasoningStarted = () => {
     if (reasoningStarted) return;
@@ -494,6 +498,7 @@ export async function streamChatAsResponses(upstream, res, requestedModel, optio
     const value = String(deltaText || "");
     if (!value) return;
     reasoning += value;
+    markFirstToken();
     ensureReasoningSummaryPartStarted();
     ensureReasoningContentPartStarted();
     writeEvent(res, "response.reasoning_summary_text.delta", {
@@ -522,6 +527,7 @@ export async function streamChatAsResponses(upstream, res, requestedModel, optio
   const appendText = (deltaText) => {
     if (!deltaText) return;
     ensureMessageStarted();
+    markFirstToken();
     text += deltaText;
     writeEvent(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: itemId, output_index: messageOutputIndex, content_index: 0, delta: deltaText });
   };
@@ -532,6 +538,7 @@ export async function streamChatAsResponses(upstream, res, requestedModel, optio
     if (toolCalls.has(index)) return toolCalls.get(index);
     const tcItemId = `fc_${crypto.randomUUID()}`;
     const tcOutputIndex = nextOutputIndex++;
+    markFirstToken();
     const entry = {
       id: tc.id || `call_${crypto.randomUUID()}`,
       name: tc.function?.name || "",
@@ -801,6 +808,7 @@ export async function streamChatAsResponses(upstream, res, requestedModel, optio
     // 调用方（请求日志）需要知道「有没有正常收尾」和「为什么没收尾」，
     // 只有上面 5 个布尔时，Codex 流式记录会整行空白，无法区分成功与 adapter_eof。
     terminalSeen,
+    firstTokenAt,
     toolCallCount: toolCalls.size,
     errorCode: streamError?.code || "",
     errorMessage: streamError ? String(streamError.message || streamError) : ""

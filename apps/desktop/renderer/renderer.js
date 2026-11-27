@@ -3606,6 +3606,25 @@ function openModelDialog(editId) {
   const fallbackSel = document.getElementById("model-vision-fallback-select");
   const visionModels = state.config.models.filter((m) => m.capabilities?.images || m.capabilities?.multimodal);
   fallbackSel.innerHTML = `<option value="">不启用</option>` + visionModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || m.id)} · ${escapeHtml(m.id)}</option>`).join("");
+  const downgradeSel = document.getElementById("model-fallback-select");
+  if (downgradeSel) {
+    // 兜底模型不限于同一供应商：按供应商分组，便于 KE 之类的模型挑别家兜底。
+    const candidates = state.config.models.filter((m) => m.id !== editId);
+    const byProvider = new Map();
+    for (const model of candidates) {
+      const providerId = model.providerId || "(unknown)";
+      if (!byProvider.has(providerId)) byProvider.set(providerId, []);
+      byProvider.get(providerId).push(model);
+    }
+    const groups = [];
+    for (const [providerId, models] of byProvider) {
+      const options = models
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.displayName || m.id)} · ${escapeHtml(m.id)}</option>`)
+        .join("");
+      groups.push(`<optgroup label="${escapeHtml(providerId)}">${options}</optgroup>`);
+    }
+    downgradeSel.innerHTML = `<option value="">不启用</option>` + groups.join("");
+  }
   const existing = editId ? state.config.models.find((m) => m.id === editId) : null;
   title.textContent = existing ? `编辑模型 · ${existing.id}` : "新增模型";
   if (existing) {
@@ -3615,6 +3634,9 @@ function openModelDialog(editId) {
     form.querySelector('[name="displayName"]').value = existing.displayName || "";
     form.querySelector('[name="aliases"]').value = (existing.aliases || []).join(", ");
     form.querySelector('[name="visionFallbackModelId"]').value = existing.visionFallbackModelId || "";
+    form.querySelector('[name="fallbackModelId"]').value = existing.fallbackModelId || "";
+    form.querySelector('[name="fallbackTimeoutMs"]').value = existing.fallbackTimeoutMs ?? "";
+    form.querySelector('[name="fallbackOnError"]').value = existing.fallbackOnError === false ? "off" : "default";
     form.querySelector('[name="proxyUrl"]').value = existing.proxyUrl || "";
     fillRetryFormFields(form, existing.retry);
     fillStreamCompatFormFields(form, existing.streamCompat);
@@ -3670,6 +3692,11 @@ function collectModelForm() {
     contextWindow: Number(raw.contextWindow) || undefined,
     maxOutputTokens: Number(raw.maxOutputTokens) || undefined,
     visionFallbackModelId: String(raw.visionFallbackModelId || "").trim() || undefined,
+    fallbackModelId: String(raw.fallbackModelId || "").trim() || undefined,
+    ...(Number.isFinite(Number(raw.fallbackTimeoutMs)) && String(raw.fallbackTimeoutMs || "").trim() !== ""
+      ? { fallbackTimeoutMs: Math.max(0, Math.trunc(Number(raw.fallbackTimeoutMs))) }
+      : {}),
+    ...(String(raw.fallbackOnError || "default") === "off" ? { fallbackOnError: false } : {}),
     proxyUrl: String(raw.proxyUrl || "").trim() || undefined,
     ...(retry ? { retry } : {}),
     ...(streamCompat ? { streamCompat } : { streamCompat: undefined }),
@@ -4848,6 +4875,32 @@ function formatTokenPair(prompt, completion) {
   return `${p.toLocaleString("en-US")} / ${c.toLocaleString("en-US")}`;
 }
 
+/**
+ * 输出速度（tok/s）：以首个内容包为生成起点，避免把等待首包的时间
+ * 算进 rate。没有 first_token_ms 的旧记录退回用整体耗时估算。
+ */
+function callLogTokenSpeed(row) {
+  const completion = Number(row?.completion_tokens ?? row?.completionTokens ?? 0);
+  const latency = Number(row?.latency_ms ?? row?.latencyMs ?? 0);
+  const firstToken = Number(row?.first_token_ms ?? row?.firstTokenMs ?? 0);
+  if (!Number.isFinite(completion) || completion <= 0) return null;
+  if (!Number.isFinite(latency) || latency <= 0) return null;
+  const generationMs = firstToken > 0 && firstToken < latency ? latency - firstToken : latency;
+  if (generationMs <= 0) return null;
+  return completion / (generationMs / 1000);
+}
+
+function formatTokenSpeed(row) {
+  const speed = callLogTokenSpeed(row);
+  if (speed == null || !Number.isFinite(speed) || speed <= 0) return "—";
+  return `${speed >= 100 ? Math.round(speed) : speed.toFixed(1)} tok/s`;
+}
+
+function formatFirstToken(ms) {
+  const value = Number(ms || 0);
+  return value > 0 ? formatCallLatency(value) : "—";
+}
+
 function callLogLatencyClass(ms) {
   const value = Number(ms || 0);
   if (value >= 30000) return "bad";
@@ -5136,7 +5189,10 @@ function renderCallLogTable() {
             </div>
           </div>
         </td>
-        <td class="call-log-tokens mono" title="prompt / completion">${escapeHtml(formatTokenPair(row.prompt_tokens, row.completion_tokens))}</td>
+        <td class="call-log-tokens mono" title="prompt / completion · 输出速度">
+          <span>${escapeHtml(formatTokenPair(row.prompt_tokens, row.completion_tokens))}</span>
+          <span class="tiny muted">${escapeHtml(formatTokenSpeed(row))}</span>
+        </td>
       </tr>
     `;
   }).join("");
@@ -5168,7 +5224,9 @@ async function openCallLogModal(row) {
       `<span class="chip ${statusCls}">${escapeHtml(status || "-")}</span>`,
       row.provider_id ? `<span class="chip">${escapeHtml(row.provider_id)}</span>` : "",
       `<span class="chip">${escapeHtml(formatCallLatency(row.latency_ms))}</span>`,
+      Number(row.first_token_ms || 0) > 0 ? `<span class="chip">首字 ${escapeHtml(formatFirstToken(row.first_token_ms))}</span>` : "",
       `<span class="chip mono">${escapeHtml(formatTokenPair(row.prompt_tokens, row.completion_tokens))} tokens</span>`,
+      callLogTokenSpeed(row) != null ? `<span class="chip good mono">${escapeHtml(formatTokenSpeed(row))}</span>` : "",
       callLogStreamLabel(row) ? `<span class="chip">${escapeHtml(callLogStreamLabel(row))}</span>` : "",
       skillInfo.count > 0 ? `<span class="chip key">skills ${escapeHtml(skillInfo.count)}</span>` : "",
       row.error ? `<span class="chip warn">${escapeHtml(row.error)}</span>` : ""
@@ -5276,7 +5334,7 @@ function renderTraceList() {
           <small>${escapeHtml(formatDate(row.ts))}</small>
         </div>
         <span class="mono req-log-item-model">${escapeHtml(row.model_id || row.requested_model || "-")}</span>
-        <small>${escapeHtml(row.latency_ms || 0)} ms · ${escapeHtml(row.total_tokens || 0)} tokens</small>
+        <small>${escapeHtml(row.latency_ms || 0)} ms · ${escapeHtml(row.total_tokens || 0)} tokens · ${escapeHtml(formatTokenSpeed(row))}${Number(row.first_token_ms || 0) > 0 ? ` · 首字 ${escapeHtml(formatFirstToken(row.first_token_ms))}` : ""}</small>
         <div class="req-log-qa">
           <small class="trace-list-snippet"><span class="req-dir">我说</span>${escapeHtml(outSnippet || "（无用户消息摘要）")}</small>
           <small class="trace-list-snippet in"><span class="req-dir">返回</span>${escapeHtml(inSnippet || "（无响应摘要）")}</small>

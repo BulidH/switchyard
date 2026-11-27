@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { contentToText, safeJsonParse } from "./utils.mjs";
 import { SseParser } from "./sse-parser.mjs";
 import { iterateUpstreamBody } from "./stream-idle-timeout.mjs";
+import { extractUsageFromSseJson, mergeUsage } from "./stream-usage.mjs";
 import {
   ANTHROPIC_PING_MS,
   startStreamKeepalive,
@@ -185,6 +186,8 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
 
   let streamError = null;
   let terminalSeen = false;
+  let firstTokenAt = null;
+  let capturedUsage = null;
   let finishReason = null; // first non-null wins
   let thinkingStarted = false;
   let thinkingStopped = false;
@@ -270,6 +273,11 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
     }
     const event = safeJsonParse(data);
     if (!event) return;
+    const eventUsage = extractUsageFromSseJson(event);
+    if (eventUsage) {
+      capturedUsage = mergeUsage(capturedUsage, eventUsage);
+      try { options.onUsage?.(capturedUsage); } catch {}
+    }
     if (event.type === "error" || event.error) {
       streamError = new Error(event.error?.message || event.message || "Chat stream returned an error");
       return;
@@ -284,6 +292,7 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
 
     const deltaReasoning = extractReasoningFieldText(delta);
     if (deltaReasoning) {
+      if (firstTokenAt == null) firstTokenAt = Date.now();
       const idx = ensureThinkingBlock();
       if (idx >= 0) {
         writeEvent(res, "content_block_delta", {
@@ -296,6 +305,7 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
     const deltaContent = delta.content;
     const deltaText = typeof deltaContent === "string" ? deltaContent : contentToText(deltaContent);
     if (deltaText) {
+      if (firstTokenAt == null) firstTokenAt = Date.now();
       const idx = ensureTextBlock();
       writeEvent(res, "content_block_delta", {
         type: "content_block_delta",
@@ -311,6 +321,7 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
         if (tc?.function?.name) entry.name = tc.function.name;
         const argDelta = tc?.function?.arguments || "";
         if (argDelta) {
+          if (firstTokenAt == null) firstTokenAt = Date.now();
           entry.input += argDelta;
           writeEvent(res, "content_block_delta", {
             type: "content_block_delta",
@@ -356,12 +367,25 @@ export async function streamChatAsAnthropic(upstream, res, requestedModel, optio
     writeEvent(res, "message_delta", {
       type: "message_delta",
       delta: { stop_reason: stopReason, stop_sequence: null },
-      usage: { output_tokens: 0 }
+      usage: { output_tokens: capturedUsage?.completion_tokens || 0 }
     });
     writeEvent(res, "message_stop", { type: "message_stop" });
   } else {
     writeAnthropicErrorEvent(res, streamError || new Error("Chat stream failed"));
   }
+  try {
+    options.onStreamSummary?.({
+      usage: capturedUsage,
+      firstTokenAt,
+      terminalState: terminalSeen && !streamError ? "completed" : "incomplete",
+      terminalReason: streamError ? "stream_error" : (terminalSeen ? "protocol_terminal" : "adapter_eof"),
+      sawTerminalEvent: terminalSeen,
+      sawMeaningfulEvent: firstTokenAt != null,
+      retryCount: 0,
+      preludeRetryCount: 0,
+      textSample: ""
+    });
+  } catch {}
   res.end();
 }
 
@@ -384,7 +408,12 @@ export async function streamResponsesAsAnthropic(upstream, res, requestedModel, 
   let streamError = null;
   let nextBlockIndex = 0;
   let outputTokens = 0;
+  let firstTokenAt = null;
+  let capturedUsage = null;
   const toolBlocks = new Map();
+  const markFirstToken = () => {
+    if (firstTokenAt == null) firstTokenAt = Date.now();
+  };
 
   const writeStart = () => writeEvent(res, "message_start", {
     type: "message_start",
@@ -429,6 +458,7 @@ export async function streamResponsesAsAnthropic(upstream, res, requestedModel, 
   const announceTool = (state) => {
     if (state.started || !state.name) return;
     state.started = true;
+    markFirstToken();
     writeEvent(res, "content_block_start", {
       type: "content_block_start",
       index: state.blockIndex,
@@ -456,6 +486,7 @@ export async function streamResponsesAsAnthropic(upstream, res, requestedModel, 
     if (!value) return;
     const index = ensureTextBlock();
     textEmitted = true;
+    markFirstToken();
     writeEvent(res, "content_block_delta", {
       type: "content_block_delta",
       index,
@@ -484,6 +515,11 @@ export async function streamResponsesAsAnthropic(upstream, res, requestedModel, 
   writeStart();
   const handleEvent = (event) => {
     if (!event || typeof event !== "object") return;
+    const eventUsage = extractUsageFromSseJson(event);
+    if (eventUsage) {
+      capturedUsage = mergeUsage(capturedUsage, eventUsage);
+      try { options.onUsage?.(capturedUsage); } catch {}
+    }
     if (event.type === "error" || event.error || event.type === "response.failed" || event.type === "response.incomplete" || event.type === "response.cancelled") {
       failed = true;
       throw new Error(event.response?.error?.message || event.error?.message || event.response?.incomplete_details?.reason || event.message || "Responses stream failed");
@@ -587,12 +623,18 @@ export async function streamResponsesAsAnthropic(upstream, res, requestedModel, 
   }
   res.end();
 
+  const usage = capturedUsage || (outputTokens ? { output_tokens: outputTokens } : null);
   try {
     options.onStreamSummary?.({
       protocol: "anthropic_messages",
-      usage: outputTokens ? { output_tokens: outputTokens } : null,
+      usage,
+      firstTokenAt,
+      terminalState: terminalSeen && !(streamError || failed) ? "completed" : "incomplete",
+      terminalReason: streamError || failed ? "stream_error" : (terminalSeen ? "protocol_terminal" : "adapter_eof"),
       sawTerminalEvent: terminalSeen,
       sawMeaningfulEvent: textEmitted || Array.from(toolBlocks.values()).some((state) => state.started),
+      retryCount: 0,
+      preludeRetryCount: 0,
       failed: Boolean(streamError || failed)
     });
   } catch {}

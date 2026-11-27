@@ -1307,6 +1307,32 @@
           <option value="">不启用</option>
         </select>
       </label>
+      <details class="callout-details compact">
+        <summary class="callout-title">慢/失败时兜底模型（可选，可跨供应商）</summary>
+        <div class="callout-body">
+          主模型报可恢复错误（网络失败 / 400 内容限制 / 429 / 5xx）、首包超时，或上游在写出任何内容前断流时，网关自动改用兜底模型重发本次请求；仅一跳，不会循环。
+          兜底模型可以来自其它供应商（例如 KE 被内容安全拦截时改走 openDesign）；请求内容会发送到该供应商，敏感场景请先确认。
+          流式请求只在上游尚未写出任何内容前切换；已经开始输出后断开无法透明重跑，避免客户端收到重复内容。
+        </div>
+        <div class="row">
+          <label>降级模型
+            <select class="field" name="fallbackModelId" id="model-fallback-select">
+              <option value="">不启用</option>
+            </select>
+          </label>
+          <label>慢请求超时（毫秒）
+            <input class="field" name="fallbackTimeoutMs" type="number" min="0" placeholder="0 表示只按错误降级">
+          </label>
+        </div>
+        <div class="row">
+          <label>错误时是否降级
+            <select class="field" name="fallbackOnError">
+              <option value="default">是（默认）</option>
+              <option value="off">否（只按超时降级）</option>
+            </select>
+          </label>
+        </div>
+      </details>
       <label>代理 URL（可选） <input class="field" name="proxyUrl" placeholder="例：http://127.0.0.1:7890"></label>
       <details class="callout-details compact">
         <summary class="callout-title">网关重试（模型级 · 覆盖供应商）</summary>

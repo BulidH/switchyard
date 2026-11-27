@@ -507,6 +507,27 @@ export function validateConfig(config) {
     const aliases = model.aliases || [];
     if (!Array.isArray(aliases)) throw new Error(`Model ${model.id} aliases must be an array`);
   }
+  // 模型级降级目标必须是另一个已存在、已启用的模型；只允许一跳，禁止自指。
+  for (const model of config.models) {
+    const fallbackModelId = String(model?.fallbackModelId || "").trim();
+    if (!fallbackModelId) continue;
+    if (fallbackModelId === model.id) {
+      throw new Error(`Model ${model.id} fallbackModelId must not point to itself`);
+    }
+    const target = config.models.find((item) => item?.id === fallbackModelId && item?.enabled !== false);
+    if (!target) {
+      throw new Error(`Model ${model.id} fallbackModelId references missing or disabled model ${fallbackModelId}`);
+    }
+    if (model.fallbackTimeoutMs != null) {
+      const timeout = Number(model.fallbackTimeoutMs);
+      if (!Number.isFinite(timeout) || timeout < 0) {
+        throw new Error(`Model ${model.id} fallbackTimeoutMs must be a non-negative number`);
+      }
+    }
+    if (model.fallbackStatuses != null && !Array.isArray(model.fallbackStatuses)) {
+      throw new Error(`Model ${model.id} fallbackStatuses must be an array`);
+    }
+  }
   return true;
 }
 

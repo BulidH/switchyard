@@ -314,6 +314,7 @@ export function initRequestLogStore() {
       api_format TEXT,
       status INTEGER,
       latency_ms INTEGER,
+      first_token_ms INTEGER DEFAULT 0,
       prompt_tokens INTEGER DEFAULT 0,
       completion_tokens INTEGER DEFAULT 0,
       total_tokens INTEGER DEFAULT 0,
@@ -345,7 +346,8 @@ function ensureRequestLogColumns() {
     ["response_summary", "TEXT"],
     ["request_body_ref", "TEXT"],
     ["cache_read_tokens", "INTEGER DEFAULT 0"],
-    ["cache_creation_tokens", "INTEGER DEFAULT 0"]
+    ["cache_creation_tokens", "INTEGER DEFAULT 0"],
+    ["first_token_ms", "INTEGER DEFAULT 0"]
   ]) {
     if (columns.has(name)) continue;
     runSql(`ALTER TABLE request_logs ADD COLUMN ${name} ${type};`);
@@ -379,6 +381,7 @@ function sanitizeEvent(entry) {
     api_format: entry.apiFormat || null,
     status: intValue(entry.status),
     latency_ms: intValue(entry.ms ?? entry.latencyMs),
+    first_token_ms: intValue(entry.firstTokenMs ?? entry.first_token_ms),
     prompt_tokens: intValue(entry.promptTokens),
     completion_tokens: intValue(entry.completionTokens),
     total_tokens: intValue(entry.totalTokens),

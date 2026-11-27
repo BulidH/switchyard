@@ -2828,3 +2828,67 @@ test("server routes Codex title sidecar to the client default model", async (t) 
   assert.deepEqual(officialHits, ["gpt-5.6-sol"]);
   assert.deepEqual(cheapHits, ["flash"]);
 });
+
+test("server captures Chat stream usage for Anthropic clients into request logs", async (t) => {
+  let upstreamBody = null;
+  const upstream = http.createServer((req, res) => {
+    let buf = "";
+    req.on("data", (chunk) => { buf += chunk; });
+    req.on("end", () => {
+      upstreamBody = JSON.parse(buf || "{}");
+      res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+      res.end([
+        'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}',
+        "",
+        'data: {"choices":[{"delta":{"content":" there"},"finish_reason":"stop"}]}',
+        "",
+        'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128}}',
+        "",
+        "data: [DONE]",
+        "",
+        ""
+      ].join("\n"));
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upPort = upstream.address().port;
+  const { tmp } = writeTempConfig({
+    host: "127.0.0.1",
+    port: 0,
+    providers: [{ id: "od", apiFormat: "openai_chat", baseUrl: `http://127.0.0.1:${upPort}/v1` }],
+    models: [{ id: "od/flash", providerId: "od", upstreamModel: "deepseek-v4.1-flash" }],
+    clients: { "claude-code": { enabled: true, allowedModels: ["*"] } }
+  });
+  const logs = [];
+  const server = createServer({ onLog: (entry) => logs.push(entry) });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => upstream.close(resolve));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const resp = await fetch(`http://127.0.0.1:${port}/claude-code/v1/messages`, {
+    method: "POST",
+    signal: AbortSignal.timeout(3_000),
+    headers: { "Content-Type": "application/json", "anthropic-version": "2023-06-01", "x-api-key": "dummy" },
+    body: JSON.stringify({
+      model: "od/flash",
+      max_tokens: 64,
+      stream: true,
+      messages: [{ role: "user", content: "hi" }]
+    })
+  });
+  const text = await resp.text();
+  assert.equal(resp.status, 200, text);
+  assert.equal(upstreamBody.stream_options?.include_usage, true);
+  assert.match(text, /"output_tokens":8/);
+  const requestLog = logs.findLast((entry) => entry.requestLog && entry.path === "/claude-code/v1/messages");
+  assert.ok(requestLog, "request log emitted");
+  assert.equal(requestLog.promptTokens, 120);
+  assert.equal(requestLog.completionTokens, 8);
+  assert.equal(requestLog.totalTokens, 128);
+  assert.ok(Number.isFinite(requestLog.firstTokenMs), "first token timing recorded");
+  assert.ok(requestLog.firstTokenMs >= 0);
+});
